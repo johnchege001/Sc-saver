@@ -1,16 +1,22 @@
 // Cloudflare Worker: Smart Contact Suite -> client sheets
-// Reads the client list from the master "Employees" tab, so adding a client is
-// just a new row (no redeploy, no per-client secret).
+// Client list comes from Supabase (scs_clients). The Google Sheet Employees tab
+// is used only as a fallback when Supabase is empty or unavailable.
 //
 // Required secrets:
-//   API_KEY           long random string (letters/numbers), also used as ?key= in the extension URL
-//   MASTER_SHEET_ID   11cdwSqtgrE1OZNoKpXtTAC6oXqp0BddO8VirYOV3ol0
-//   CLIENT_EMAIL      service account email
-//   PRIVATE_KEY       service account private key (full PEM)
+//   API_KEY             long random string (letters/numbers), also used as ?key= in the extension URL
+//   CLIENT_EMAIL        service account email
+//   PRIVATE_KEY         service account private key (full PEM)
+//   SUPABASE_ANON_KEY   Supabase publishable / anon key (read-only)
+//
+// Required variables:
+//   MASTER_SHEET_ID     fallback master sheet ID
+//   SUPABASE_URL        https://YOUR-PROJECT.supabase.co
+//   SUPABASE_TABLE      scs_clients
+//   CLIENTS_SOURCE      supabase
 //
 // Optional variables:
 //   MASTER_TAB_NAME     default "Employees"
-//   DEFAULT_SHEET_NAME  default "Leads" (used when the master row has no tab column)
+//   DEFAULT_SHEET_NAME  default "Leads"
 //
 // Optional KV binding:
 //   SCS_KV              caches the Google token and the client list
@@ -173,21 +179,98 @@ function buildIndex(list) {
   return byKey;
 }
 
+async function loadSupabaseClients(env) {
+  const baseURL = String(env.SUPABASE_URL || "").replace(/\/+$/, "");
+  const anonKey = String(env.SUPABASE_ANON_KEY || "");
+  const table = String(env.SUPABASE_TABLE || "scs_clients").trim() || "scs_clients";
+  if (!baseURL || !anonKey) {
+    throw new Error("Supabase is not configured");
+  }
+
+  const endpoint = `${baseURL}/rest/v1/${encodeURIComponent(table)}?select=*&is_active=eq.true&order=client_name.asc`;
+  const response = await fetch(endpoint, {
+    headers: {
+      apikey: anonKey,
+      Authorization: `Bearer ${anonKey}`
+    }
+  });
+
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(`Supabase read failed (${response.status}): ${text.slice(0, 300)}`);
+  }
+
+  const rows = await response.json();
+  if (!Array.isArray(rows)) {
+    return [];
+  }
+
+  const defaultSheet = String(env.DEFAULT_SHEET_NAME || "Leads").trim() || "Leads";
+  return rows.map((row) => {
+    const sheetRaw = String(row["sheet_ID"] || row.sheet_id || row.sheet_url || "").trim();
+    return {
+      key: String(row.id || ""),
+      name: String(row.client_name || "").trim(),
+      employer: String(row.client_name || "").trim(),
+      employee: "",
+      spreadsheetId: extractSpreadsheetId(sheetRaw),
+      sheetName: String(row.sheet_name || "").trim() || defaultSheet,
+      docUrl: "",
+      docUrls: [],
+      email: String(row.email || "").trim(),
+      phone: String(row.phone || "").trim(),
+      companyName: String(row.company_name || "").trim(),
+      website: String(row.website || "").trim(),
+      fullName: String(row.full_name || "").trim(),
+      firstName: String(row.first_name || "").trim(),
+      lastName: String(row.last_name || "").trim(),
+      howDidYouHearAboutUs: String(row.how_did_you_hear_about_us || "").trim(),
+      subject: String(row.subject || "").trim(),
+      message: String(row.message || "").trim(),
+      fullAddress: String(row.full_address || "").trim(),
+      country: String(row.country || "").trim(),
+      entriesCompleted: "",
+      status: ""
+    };
+  }).filter((client) => client.name && client.spreadsheetId);
+}
+
 async function loadClients(env, force = false) {
   const now = Date.now();
-  if (!force && cachedClients.list && now - cachedClients.at < CLIENT_CACHE_MS) {
+  const source = String(env.CLIENTS_SOURCE || (env.SUPABASE_URL ? "supabase" : "sheets")).toLowerCase();
+
+  if (!force && cachedClients.list && cachedClients.source === source && now - cachedClients.at < CLIENT_CACHE_MS) {
     return cachedClients;
   }
 
   if (!force && env.SCS_KV) {
     try {
       const stored = await env.SCS_KV.get("clients", "json");
-      if (stored && stored.at && now - stored.at < CLIENT_CACHE_MS && Array.isArray(stored.list)) {
-        cachedClients = { at: stored.at, list: stored.list, byKey: buildIndex(stored.list) };
+      if (stored && stored.source === source && stored.at && now - stored.at < CLIENT_CACHE_MS && Array.isArray(stored.list)) {
+        cachedClients = { at: stored.at, source, list: stored.list, byKey: buildIndex(stored.list) };
         return cachedClients;
       }
     } catch (_error) {
       // Cache is best-effort.
+    }
+  }
+
+  if (source === "supabase" && env.SUPABASE_URL && env.SUPABASE_ANON_KEY) {
+    try {
+      const supabaseList = await loadSupabaseClients(env);
+      if (supabaseList.length > 0) {
+        cachedClients = { at: now, source, list: supabaseList, byKey: buildIndex(supabaseList) };
+        if (env.SCS_KV) {
+          try {
+            await env.SCS_KV.put("clients", JSON.stringify({ at: now, source, list: supabaseList }), { expirationTtl: 900 });
+          } catch (_error) {
+            // Cache is best-effort.
+          }
+        }
+        return cachedClients;
+      }
+    } catch (_error) {
+      // Fall back to the Google Sheet below.
     }
   }
 
@@ -262,10 +345,10 @@ async function loadClients(env, force = false) {
     });
   }
 
-  cachedClients = { at: now, list, byKey: buildIndex(list) };
+  cachedClients = { at: now, source: "sheets", list, byKey: buildIndex(list) };
   if (env.SCS_KV) {
     try {
-      await env.SCS_KV.put("clients", JSON.stringify({ at: now, list }), { expirationTtl: 900 });
+      await env.SCS_KV.put("clients", JSON.stringify({ at: now, source: "sheets", list }), { expirationTtl: 900 });
     } catch (_error) {
       // Cache is best-effort.
     }
@@ -283,20 +366,33 @@ function findClient(cache, query) {
 }
 
 function publicClient(client) {
-  const docUrls = String(client.docUrl || "")
-    .split(/[|\n]+/)
-    .map((value) => value.trim())
-    .filter(Boolean);
+  const docUrls = Array.isArray(client.docUrls) && client.docUrls.length > 0
+    ? client.docUrls
+    : String(client.docUrl || "")
+      .split(/[|\n]+/)
+      .map((value) => value.trim())
+      .filter(Boolean);
   return {
     key: client.key,
     name: client.name,
-    employee: client.employee,
+    employee: client.employee || "",
     sheetName: client.sheetName,
-    docUrl: client.docUrl,
+    docUrl: client.docUrl || "",
     docUrls,
-    email: client.email,
-    entriesCompleted: client.entriesCompleted,
-    status: client.status
+    email: client.email || "",
+    phone: client.phone || "",
+    companyName: client.companyName || "",
+    website: client.website || "",
+    fullName: client.fullName || "",
+    firstName: client.firstName || "",
+    lastName: client.lastName || "",
+    howDidYouHearAboutUs: client.howDidYouHearAboutUs || "",
+    subject: client.subject || "",
+    message: client.message || "",
+    fullAddress: client.fullAddress || "",
+    country: client.country || "",
+    entriesCompleted: client.entriesCompleted || "",
+    status: client.status || ""
   };
 }
 

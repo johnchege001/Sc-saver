@@ -6,3 +6,6 @@ workers_dev = true
 [vars]
 MASTER_TAB_NAME = "Employees"
 DEFAULT_SHEET_NAME = "Leads"
+CLIENTS_SOURCE = "supabase"
+SUPABASE_URL = "https://jfezbrovapbucbjeyedk.supabase.co"
+SUPABASE_TABLE = "scs_clients"
