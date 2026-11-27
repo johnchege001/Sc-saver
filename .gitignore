@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+.dev.vars
+secrets/
+*.local.txt
+scs-saver-*.json
+*.pem
