@@ -258,17 +258,17 @@ async function loadClients(env, force = false) {
   if (source === "supabase" && env.SUPABASE_URL && env.SUPABASE_ANON_KEY) {
     try {
       const supabaseList = await loadSupabaseClients(env);
-      if (supabaseList.length > 0) {
-        cachedClients = { at: now, source, list: supabaseList, byKey: buildIndex(supabaseList) };
-        if (env.SCS_KV) {
-          try {
-            await env.SCS_KV.put("clients", JSON.stringify({ at: now, source, list: supabaseList }), { expirationTtl: 900 });
-          } catch (_error) {
-            // Cache is best-effort.
-          }
+      // Trust Supabase even when it returns zero active clients. The Google
+      // Sheet fallback is only used when the Supabase request itself fails.
+      cachedClients = { at: now, source, list: supabaseList, byKey: buildIndex(supabaseList) };
+      if (env.SCS_KV) {
+        try {
+          await env.SCS_KV.put("clients", JSON.stringify({ at: now, source, list: supabaseList }), { expirationTtl: 900 });
+        } catch (_error) {
+          // Cache is best-effort.
         }
-        return cachedClients;
       }
+      return cachedClients;
     } catch (_error) {
       // Fall back to the Google Sheet below.
     }
