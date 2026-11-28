@@ -480,7 +480,7 @@ export default {
         originalURL,
         String(body.contactURL || "").trim(),
         String(body.timestamp || new Date().toISOString()),
-        String(body.phones || "").trim()
+        String(Array.isArray(body.phones) ? body.phones.join(", ") : (body.phones || "")).replace(/\+/g, "").trim()
       ];
       if (Array.isArray(body.emails)) {
         for (const email of body.emails) {
