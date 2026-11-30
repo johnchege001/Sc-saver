@@ -397,7 +397,7 @@ function publicClient(client) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS });
     }
@@ -406,14 +406,23 @@ export default {
 
     if (request.method === "GET") {
       const wantsClients = url.searchParams.get("clients") === "1" || url.searchParams.get("list") === "1";
+      const apiKey = url.searchParams.get("key") || request.headers.get("X-Api-Key") || "";
+      const authorized = Boolean(env.API_KEY && apiKey === env.API_KEY);
+
       if (!wantsClients) {
+        if (authorized) {
+          const warm = getAccessToken(env).catch(() => {});
+          if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(warm);
+        }
         return json({ ok: true, status: "ready" });
       }
 
-      const apiKey = url.searchParams.get("key") || request.headers.get("X-Api-Key") || "";
-      if (!env.API_KEY || apiKey !== env.API_KEY) {
+      if (!authorized) {
         return json({ ok: false, status: "error", message: "Unauthorized" }, 401);
       }
+
+      const warm = getAccessToken(env).catch(() => {});
+      if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(warm);
 
       try {
         const force = url.searchParams.get("refresh") === "1";
