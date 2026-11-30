@@ -10,3 +10,7 @@ CLIENTS_SOURCE = "supabase"
 SUPABASE_URL = "https://jfezbrovapbucbjeyedk.supabase.co"
 SUPABASE_TABLE = "scs_clients"
 CLIENT_EMAIL = "smart-contact-suite@scs-saver.iam.gserviceaccount.com"
+
+[[kv_namespaces]]
+binding = "SCS_KV"
+id = "e656668338494ce197a08f85cc24823f"
