@@ -26,9 +26,14 @@ const SCOPE = "https://www.googleapis.com/auth/spreadsheets";
 const SHEETS_API = "https://sheets.googleapis.com/v4/spreadsheets";
 const MAX_BODY_BYTES = 100000;
 const CLIENT_CACHE_MS = 5 * 60 * 1000;
+// A save that references an unknown client used to re-read Supabase on every
+// single request. That doubled save latency whenever a key went stale, so the
+// forced refresh is now rate limited.
+const FORCE_RELOAD_MIN_MS = 60 * 1000;
 
 let cachedToken = null; // { accessToken, expiresAt }
-let cachedClients = { at: 0, list: null, byKey: null };
+let cachedClients = { at: 0, source: "", list: null, byKey: null };
+let lastForcedReloadAt = 0;
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -37,10 +42,14 @@ const CORS = {
   "Access-Control-Max-Age": "86400"
 };
 
-function json(data, status = 200) {
+function json(data, status = 200, extraHeaders = null) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8", ...CORS }
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...CORS,
+      ...(extraHeaders || {})
+    }
   });
 }
 
@@ -70,13 +79,13 @@ function pemToArrayBuffer(pem) {
   return bytes.buffer;
 }
 
-async function getAccessToken(env) {
+async function getAccessToken(env, forceRefresh = false) {
   const now = Math.floor(Date.now() / 1000);
-  if (cachedToken && cachedToken.expiresAt - 90 > now) {
+  if (!forceRefresh && cachedToken && cachedToken.expiresAt - 90 > now) {
     return cachedToken.accessToken;
   }
 
-  if (env.SCS_KV) {
+  if (!forceRefresh && env.SCS_KV) {
     try {
       const stored = await env.SCS_KV.get("google_token", "json");
       if (stored && stored.expiresAt - 90 > now && stored.accessToken) {
@@ -172,9 +181,20 @@ function normalizeHeader(value) {
 
 function buildIndex(list) {
   const byKey = new Map();
+  const add = (candidate, client) => {
+    const key = String(candidate || "").trim().toLowerCase();
+    if (key && !byKey.has(key)) byKey.set(key, client);
+  };
   for (const client of list) {
-    byKey.set(client.key, client);
-    byKey.set(client.name.toLowerCase(), client);
+    const uuid = String(client.key || "").trim();
+    add(uuid, client);
+    // Allow short uuid prefixes so a truncated ?client= value still resolves.
+    if (uuid.length >= 8) add(uuid.slice(0, 8), client);
+    const name = String(client.name || "").trim();
+    add(name, client);
+    add(slugify(name), client);
+    add(slugify(name).replace(/-/g, ""), client);
+    if (client.email) add(client.email, client);
   }
   return byKey;
 }
@@ -237,6 +257,17 @@ async function loadSupabaseClients(env) {
 
 async function loadClients(env, force = false) {
   const now = Date.now();
+
+  // Forced refreshes are rate limited. A stale ?client= value used to trigger a
+  // full Supabase round trip on every save; now at most one per minute.
+  if (force) {
+    if (cachedClients.list && now - lastForcedReloadAt < FORCE_RELOAD_MIN_MS) {
+      force = false;
+    } else {
+      lastForcedReloadAt = now;
+    }
+  }
+
   const source = String(env.CLIENTS_SOURCE || (env.SUPABASE_URL ? "supabase" : "sheets")).toLowerCase();
 
   if (!force && cachedClients.list && cachedClients.source === source && now - cachedClients.at < CLIENT_CACHE_MS) {
@@ -357,11 +388,15 @@ async function loadClients(env, force = false) {
 }
 
 function findClient(cache, query) {
-  if (!query) return null;
-  const raw = String(query).trim();
-  return cache.byKey.get(raw) ||
-    cache.byKey.get(raw.toLowerCase()) ||
-    cache.byKey.get(slugify(raw)) ||
+  if (!query || !cache || !cache.byKey) return null;
+  const raw = String(query).trim().toLowerCase();
+  const direct = cache.byKey.get(raw);
+  if (direct) return direct;
+
+  const slug = slugify(raw);
+  return cache.byKey.get(slug) ||
+    cache.byKey.get(slug.replace(/-/g, "")) ||
+    cache.byKey.get(raw.replace(/-/g, " ")) ||
     null;
 }
 
@@ -405,24 +440,31 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "GET") {
-      const wantsClients = url.searchParams.get("clients") === "1" || url.searchParams.get("list") === "1";
+      const pathName = url.pathname.replace(/\/+$/, "").toLowerCase();
+      const wantsClients = url.searchParams.get("clients") === "1" ||
+        url.searchParams.get("list") === "1" ||
+        pathName === "/clients";
       const apiKey = url.searchParams.get("key") || request.headers.get("X-Api-Key") || "";
       const authorized = Boolean(env.API_KEY && apiKey === env.API_KEY);
 
+      const warm = (() => {
+        if (!authorized) return null;
+        // Warm both the Google token and the Supabase client list so the first
+        // real save does not pay for either cold path.
+        return Promise.all([
+          getAccessToken(env).catch(() => {}),
+          loadClients(env, false).catch(() => {})
+        ]);
+      })();
+      if (warm && ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(warm);
+
       if (!wantsClients) {
-        if (authorized) {
-          const warm = getAccessToken(env).catch(() => {});
-          if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(warm);
-        }
-        return json({ ok: true, status: "ready" });
+        return json({ ok: true, status: "ready", clients: Boolean(cachedClients.list) });
       }
 
       if (!authorized) {
         return json({ ok: false, status: "error", message: "Unauthorized" }, 401);
       }
-
-      const warm = getAccessToken(env).catch(() => {});
-      if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(warm);
 
       try {
         const force = url.searchParams.get("refresh") === "1";
@@ -457,7 +499,8 @@ export default {
 
       let body;
       try {
-        body = JSON.parse(raw);
+        // Strip a stray UTF-8 BOM; some tools prepend one when posting JSON.
+        body = JSON.parse(raw.replace(/^\uFEFF+/, ""));
       } catch (_error) {
         return json({ ok: false, status: "error", message: "Invalid JSON" }, 400);
       }
@@ -466,6 +509,13 @@ export default {
       if (!requested) {
         return json({ ok: false, status: "error", message: "client is required" }, 400);
       }
+
+      // Start the token exchange while the client list loads so the two slow
+      // calls overlap instead of running back to back.
+      const tokenPromise = getAccessToken(env).then(
+        (value) => ({ token: value }),
+        (error) => ({ error })
+      );
 
       let cache = await loadClients(env, false);
       let client = findClient(cache, requested);
@@ -513,18 +563,44 @@ export default {
         await env.SCS_KV.put(cacheKey, confirmationNumber, { expirationTtl: 86400 });
       }
 
-      const token = await getAccessToken(env);
-      const escapedSheet = `'${client.sheetName.replace(/'/g, "''")}'!A:G`;
-      const appendURL = `${SHEETS_API}/${encodeURIComponent(client.spreadsheetId)}/values/${encodeURIComponent(escapedSheet)}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`;
+      const ready = await tokenPromise;
+      let token = ready && ready.token ? ready.token : await getAccessToken(env);
+      const sheetsStartedAt = Date.now();
 
-      const response = await fetch(appendURL, {
+      const escapedSheet = `'${client.sheetName.replace(/'/g, "''")}'!A:G`;
+      // INSERT_ROWS is the safe default: it inserts new rows instead of writing
+      // over the first row below the table, so a trailing gap in the tab can
+      // never clobber existing data. `?insert=0` / INSERT_ROWS="0" switches to
+      // plain OVERWRITE append for benchmarking.
+      const insertRows = String(env.INSERT_ROWS || "1") !== "0" && url.searchParams.get("insert") !== "0";
+      const appendURL = `${SHEETS_API}/${encodeURIComponent(client.spreadsheetId)}/values/${encodeURIComponent(escapedSheet)}:append` +
+        "?valueInputOption=RAW&fields=updates%28updatedRange%2CupdatedRows%29" +
+        (insertRows ? "&insertDataOption=INSERT_ROWS" : "");
+
+      const sendAppend = (accessToken) => fetch(appendURL, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${accessToken}`,
           "Content-Type": "application/json"
         },
         body: JSON.stringify({ values: [row] })
       });
+
+      let response = await sendAppend(token);
+      if (response.status === 401) {
+        // The cached token was rejected. Drop it and retry once with a fresh one
+        // instead of failing the save.
+        cachedToken = null;
+        if (env.SCS_KV) {
+          try {
+            await env.SCS_KV.delete("google_token");
+          } catch (_error) {
+            // Best effort.
+          }
+        }
+        token = await getAccessToken(env, true);
+        response = await sendAppend(token);
+      }
 
       const text = await response.text();
       if (!response.ok) {
@@ -543,13 +619,15 @@ export default {
         // Response body is optional.
       }
 
+      const sheetsMs = Date.now() - sheetsStartedAt;
       return json({
         ok: true,
         status: "success",
         client: client.name,
         confirmationNumber,
-        updatedRange
-      });
+        updatedRange,
+        elapsedMs: sheetsMs
+      }, 200, { "Server-Timing": `sheets;dur=${sheetsMs}` });
     } catch (error) {
       return json({
         ok: false,

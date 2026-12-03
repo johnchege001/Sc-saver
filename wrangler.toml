@@ -1,4 +1,4 @@
-name = "scs-saver"
+name = "sc-saver"
 main = "worker.js"
 compatibility_date = "2026-01-01"
 workers_dev = true
@@ -14,3 +14,9 @@ CLIENT_EMAIL = "smart-contact-suite@scs-saver.iam.gserviceaccount.com"
 [[kv_namespaces]]
 binding = "SCS_KV"
 id = "e656668338494ce197a08f85cc24823f"
+
+# Keep request logs so slow saves can be diagnosed in the dashboard
+# (Workers & Pages -> sc-saver -> Logs) or with `wrangler tail sc-saver`.
+[observability]
+enabled = true
+
